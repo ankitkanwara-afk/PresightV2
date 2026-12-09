@@ -1,0 +1,7 @@
+{
+  "products": [
+    { "id": "prd_core_platform", "label": "Core Platform", "is_active": true, "sort_order": 1 },
+    { "id": "prd_analytics", "label": "Analytics Module", "is_active": true, "sort_order": 2 },
+    { "id": "prd_other", "label": "Other", "is_active": true, "sort_order": 99 }
+  ]
+}

@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>PreSight Activity Workspace v2</title>
+    <title>PreSight: Presales Impact Console</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
@@ -24,7 +24,7 @@
 
       <section class="workspace">
         <header class="topbar">
-          <h1>PreSight2 - Presales Impact Console</h1>
+          <h1>PreSight: Presales Impact Console</h1>
           <div class="topbar-actions">
             <button id="prevMonthBtn" type="button" class="ghost-btn">&#8592;</button>
             <div class="month-pill" id="activeMonthLabel">Month</div>
@@ -125,11 +125,19 @@
               <form id="adminUserForm" class="admin-user-form">
                 <label>
                   Full Name
-                  <input id="adminUserName" name="displayName" placeholder="Ankit Kanwara" required />
+                  <input id="adminUserName" name="displayName" placeholder="Jordan Lee" required />
                 </label>
                 <label>
                   Email
                   <input id="adminUserEmail" name="email" type="email" placeholder="firstname.lastname@company.com" required />
+                </label>
+                <label>
+                  Role
+                  <select id="adminUserRole" name="role">
+                    <option value="presales">Presales</option>
+                    <option value="sales">Sales</option>
+                    <option value="admin">Admin</option>
+                  </select>
                 </label>
                 <button type="submit">Add User</button>
               </form>
@@ -163,7 +171,7 @@
           <h3>PreSight Login</h3>
         </div>
         <form id="loginForm" class="form-grid">
-          <label>Email <input id="loginEmail" type="email" placeholder="your.email@company.com" required /></label>
+          <label>Email <input id="loginEmail" type="email" placeholder="you@company.com" required /></label>
           <label>Password <input id="loginPassword" type="password" placeholder="••••••••" required /></label>
           <p id="loginMessage" class="error-text hidden"></p>
           <button type="submit">Login</button>
@@ -178,8 +186,8 @@
         </div>
         <p class="text-muted">You must update your default password to continue.</p>
         <form id="passwordResetForm" class="form-grid">
-          <label>New Password <input id="resetNewPassword" type="password" minlength="6" required /></label>
-          <label>Confirm Password <input id="resetConfirmPassword" type="password" minlength="6" required /></label>
+          <label>New Password <input id="resetNewPassword" type="password" minlength="8" required /></label>
+          <label>Confirm Password <input id="resetConfirmPassword" type="password" minlength="8" required /></label>
           <p id="resetMessage" class="error-text hidden"></p>
           <button type="submit">Update Password</button>
         </form>
