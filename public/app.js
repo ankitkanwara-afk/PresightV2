@@ -5,8 +5,37 @@ function toLocalDate(d = new Date()) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-const currentMonth = "2026-05";
-const currentUserId = "u-ankit-kanwara";
+const currentMonth = toLocalMonth();
+
+let sessionUser = null;
+let sessionToken = localStorage.getItem("presight-session-token");
+if (sessionToken) {
+  const storedUser = localStorage.getItem("presight-session-user");
+  if (storedUser) sessionUser = JSON.parse(storedUser);
+}
+const currentUserId = sessionUser ? sessionUser.userId : null;
+const isAdmin = sessionUser?.role === "admin";
+
+function clearSession() {
+  localStorage.removeItem("presight-session-token");
+  localStorage.removeItem("presight-session-user");
+}
+
+// Every API call carries the session token; an expired session sends the user back to login.
+async function apiFetch(url, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
+  const res = await fetch(url, { ...options, headers });
+  if (res.status === 401 && sessionToken) {
+    clearSession();
+    location.reload();
+  }
+  return res;
+}
+
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
 
 const ACTIVITY_TYPES = [
   ["at_customer_call", "Customer Call"],
@@ -34,34 +63,34 @@ const INDUSTRIES = [
   ["ind_other", "Other"]
 ];
 const USE_CASES = [
-  ["uc_support_automation", "Support Automation"],
-  ["uc_sales_assist", "Sales Assist"],
-  ["uc_marketing_engagement", "Marketing Engagement"],
-  ["uc_commerce_conversational", "Conversational Commerce"],
-  ["uc_customer_service", "Customer Service"],
+  ["uc_customer_support", "Customer Support"],
+  ["uc_sales_enablement", "Sales Enablement"],
+  ["uc_marketing", "Marketing & Engagement"],
+  ["uc_digital_commerce", "Digital Commerce"],
+  ["uc_operations", "Operations & Workflow"],
   ["uc_other", "Other"]
 ];
 const CHANNELS = [
-  ["ch_whatsapp", "WhatsApp"],
-  ["ch_voice", "Voice"],
-  ["ch_web_chat", "Web Chat"],
   ["ch_email", "Email"],
+  ["ch_voice", "Phone / Voice"],
+  ["ch_messaging", "Messaging"],
+  ["ch_web", "Web / In-app"],
   ["ch_other", "Other"]
 ];
 const PRODUCTS = [
-  ["prd_ai_agents", "AI Agents"],
-  ["prd_agent_assist", "Agent Assist"],
-  ["prd_campaign_manager", "Campaign Manager"],
-  ["prd_journey_builder", "Journey Builder"],
-  ["prd_voice_ai", "Voice AI"],
+  ["prd_core_platform", "Core Platform"],
+  ["prd_analytics", "Analytics Module"],
+  ["prd_automation", "Automation Module"],
+  ["prd_integrations", "Integrations"],
+  ["prd_professional_services", "Professional Services"],
   ["prd_other", "Other"]
 ];
 
 let labelMap = Object.fromEntries([...ACTIVITY_TYPES, ...CALL_TYPES, ...INDUSTRIES, ...USE_CASES, ...CHANNELS, ...PRODUCTS]);
 
 const seed = {
-  version: 12,
-  users: [{ id: "u-ankit-kanwara", name: "Ankit K", email: "presales.lead@example.com", role: "presales", active: true, presalesRegionId: "region_in" }],
+  version: 13,
+  users: sessionUser ? [{ id: sessionUser.userId, name: sessionUser.displayName, email: sessionUser.email, active: true }] : [],
   defaults: {
     category: "external",
     activityTypeId: "at_customer_call",
@@ -83,7 +112,7 @@ function loadState() {
   if (!raw) return structuredClone(seed);
   try {
     const parsed = JSON.parse(raw);
-    if (!parsed.version || parsed.version < 12) return structuredClone(seed);
+    if (!parsed.version || parsed.version < 13) return structuredClone(seed);
     return parsed;
   } catch {
     return structuredClone(seed);
@@ -100,13 +129,6 @@ function selectedMonth() {
 }
 function userName(id) {
   return state.users.find((u) => u.id === id)?.name || id;
-}
-
-let sessionUser = null;
-let sessionToken = localStorage.getItem("presight-session-token");
-if (sessionToken) {
-  const storedUser = localStorage.getItem("presight-session-user");
-  if (storedUser) sessionUser = JSON.parse(storedUser);
 }
 
 function checkAuth() {
@@ -299,8 +321,8 @@ function renderTableRows(selector, rows, mode) {
         <td>${a.date}</td>
         <td><span class="chip ${a.sourceType === "superagent" ? "ok" : "warn"}">${a.sourceType}</span></td>
         <td>${labelMap[a.activityTypeId] || "-"}</td>
-        <td>${a.accountName || "-"}</td>
-        <td class="description-cell">${a.summary || "-"}</td>
+        <td>${esc(a.accountName || "-")}</td>
+        <td class="description-cell">${esc(a.summary || "-")}</td>
         <td>${a.customerEmailsSent || 0}</td>
         <td>
           <button class="tiny-btn" data-action="edit" data-id="${a.id}" type="button">Edit</button>
@@ -324,11 +346,11 @@ function renderWinsTable() {
   tbody.innerHTML = rows
     .map(
       (a) => `<tr>
-        <td>${a.sfdcOpportunityId || "-"}</td>
-        <td>${a.accountName || "-"}</td>
+        <td>${esc(a.sfdcOpportunityId || "-")}</td>
+        <td>${esc(a.accountName || "-")}</td>
         <td><span class="chip ${a.dealOutcome === "win" ? "ok" : "warn"}">${a.dealOutcome}</span></td>
-        <td>${userName(a.ownerUserId)}</td>
-        <td>${a.sfdcOpportunityLink ? `<a href="${a.sfdcOpportunityLink}" target="_blank" rel="noreferrer">Open in SFDC</a>` : "-"}</td>
+        <td>${esc(userName(a.ownerUserId))}</td>
+        <td>${/^https?:\/\//i.test(a.sfdcOpportunityLink || "") ? `<a href="${esc(a.sfdcOpportunityLink)}" target="_blank" rel="noreferrer">Open in SFDC</a>` : "-"}</td>
       </tr>`
     )
     .join("");
@@ -345,9 +367,9 @@ function renderAdminUsersTable() {
   tbody.innerHTML = rows
     .map(
       (u) => `<tr>
-      <td>${u.id}</td>
-      <td>${u.name || "-"}</td>
-      <td>${u.email || "-"}</td>
+      <td>${esc(u.id)}</td>
+      <td>${esc(u.name || "-")}</td>
+      <td>${esc(u.email || "-")}</td>
       <td>${u.active ? "Yes" : "No"}</td>
       <td>
         <button class="tiny-btn secondary-btn" data-action="reset-pass" data-id="${u.id}" type="button">Reset Password</button>
@@ -461,14 +483,10 @@ async function refresh() {
   document.getElementById("listTitle").textContent = `My Activities - ${month} (${modeLabel})`;
   document.getElementById("activeMonthLabel").textContent = monthTitle(month);
   
-  console.log(`Refreshing UI for month=${month}, user=${currentUserId}`);
-
   try {
     // 1. Fetch Activities
-    const actRes = await fetch(`${API_BASE}/api/activities?month=${month}&ownerUserId=${currentUserId}`);
+    const actRes = await apiFetch(`${API_BASE}/api/activities?month=${month}&ownerUserId=${currentUserId}`);
     const actData = await actRes.json();
-    console.log("Activities API Response:", actData);
-    
     if (actData && Array.isArray(actData.items)) {
       state.activities = actData.items;
     } else {
@@ -476,9 +494,8 @@ async function refresh() {
     }
 
     // 2. Fetch Reports
-    const repRes = await fetch(`${API_BASE}/api/reports/wins-losses?month=${month}&ownerUserId=${currentUserId}`);
+    const repRes = await apiFetch(`${API_BASE}/api/reports/wins-losses?month=${month}&ownerUserId=${currentUserId}`);
     const repData = await repRes.json();
-    console.log("Reports API Response:", repData);
     apiReportData = repData;
 
   } catch (err) {
@@ -493,6 +510,7 @@ async function refresh() {
 
 function setup() {
   const form = document.getElementById("activityForm");
+  if (!isAdmin) document.querySelector('[data-nav-view="adminView"]')?.classList.add("hidden");
   document.getElementById("currentUserLabel").textContent = userName(currentUserId);
 
   fillSelect(document.getElementById("activityTypeInput"), ACTIVITY_TYPES, false);
@@ -542,7 +560,7 @@ function setup() {
     }
     if (action === "commit") {
       const newStatus = row.commitStatus === "committed" ? "not_committed" : "committed";
-      fetch(`${API_BASE}/api/activities/${id}/commit`, {
+      apiFetch(`${API_BASE}/api/activities/${id}/commit`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ commitStatus: newStatus })
@@ -553,7 +571,7 @@ function setup() {
     }
     if (action === "reject") {
       if (window.confirm("Reject this record? It will be archived from active view.")) {
-        fetch(`${API_BASE}/api/activities/${id}/reject`, { method: "POST" })
+        apiFetch(`${API_BASE}/api/activities/${id}/reject`, { method: "POST" })
           .then(() => refresh())
           .catch(console.error);
       }
@@ -561,25 +579,24 @@ function setup() {
     }
     if (action === "delete") {
       if (window.confirm("Delete this record permanently?")) {
-        fetch(`${API_BASE}/api/activities/${id}`, { method: "DELETE" })
+        apiFetch(`${API_BASE}/api/activities/${id}`, { method: "DELETE" })
           .then(() => refresh())
           .catch(console.error);
       }
       return;
     }
     if (action === "reset-pass") {
-      if (window.confirm(`Reset password for ${userName(id)} to default?`)) {
-        fetch(`${API_BASE}/api/admin/users/${id}/reset-password`, { method: "POST" })
+      if (window.confirm(`Issue a temporary password for ${userName(id)}?`)) {
+        apiFetch(`${API_BASE}/api/admin/users/${id}/reset-password`, { method: "POST" })
           .then(r => r.json())
-          .then(data => alert(data.message || "Password reset."))
+          .then(data => alert(data.temporaryPassword ? `Temporary password: ${data.temporaryPassword}\n\n${data.message}` : data.error || "Reset failed."))
           .catch(console.error);
       }
     }
   });
 
   document.getElementById("logoutBtn").addEventListener("click", () => {
-    localStorage.removeItem("presight-session-token");
-    localStorage.removeItem("presight-session-user");
+    clearSession();
     location.reload();
   });
 
@@ -607,8 +624,7 @@ function setup() {
       sessionUser = data.user;
       localStorage.setItem("presight-session-token", sessionToken);
       localStorage.setItem("presight-session-user", JSON.stringify(sessionUser));
-      document.getElementById("loginOverlay").classList.add("hidden");
-      refresh();
+      location.reload();
     } catch {
       msg.textContent = "Network error during login.";
       msg.classList.remove("hidden");
@@ -630,10 +646,10 @@ function setup() {
     }
 
     try {
-      const res = await fetch(`${API_BASE}/api/auth/change-password`, {
+      const res = await apiFetch(`${API_BASE}/api/auth/change-password`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userId: sessionUser.userId, newPassword: newPass })
+        body: JSON.stringify({ newPassword: newPass })
       });
       if (!res.ok) {
         const data = await res.json();
@@ -653,7 +669,7 @@ function setup() {
 
   document.getElementById("bulkCommitBtn").addEventListener("click", () => {
     if (window.confirm("Commit all pending activities for this month?")) {
-      fetch(`${API_BASE}/api/activities/bulk-commit`, {
+      apiFetch(`${API_BASE}/api/activities/bulk-commit`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ month: selectedMonth(), ownerUserId: currentUserId })
@@ -688,10 +704,11 @@ function setup() {
     adminUserMessage.textContent = "";
     const payload = {
       displayName: document.getElementById("adminUserName").value.trim(),
-      email: document.getElementById("adminUserEmail").value.trim().toLowerCase()
+      email: document.getElementById("adminUserEmail").value.trim().toLowerCase(),
+      role: document.getElementById("adminUserRole").value
     };
     try {
-      const res = await fetch(`${API_BASE}/api/admin/users`, {
+      const res = await apiFetch(`${API_BASE}/api/admin/users`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
@@ -707,7 +724,7 @@ function setup() {
         persist();
       }
       adminUserForm.reset();
-      adminUserMessage.textContent = `Added user ${normalized.name} (${normalized.email}).`;
+      adminUserMessage.textContent = `Added ${normalized.name} (${normalized.email}). Temporary password: ${data.temporaryPassword} (shown once; they must change it at first login).`;
       refresh();
     } catch {
       adminUserMessage.textContent = "Network error while adding user.";
@@ -755,7 +772,7 @@ function setup() {
     const method = idx >= 0 ? "PATCH" : "POST";
     const url = idx >= 0 ? `${API_BASE}/api/activities/${payload.id}` : `${API_BASE}/api/activities`;
 
-    fetch(url, {
+    apiFetch(url, {
       method,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
@@ -778,7 +795,7 @@ function setup() {
   });
 
   applyDefaults(form);
-  fetch(`${API_BASE}/api/config/taxonomies`)
+  apiFetch(`${API_BASE}/api/config/taxonomies`)
     .then((r) => r.json())
     .then((cfg) => {
       // 1. Update labelMap from fetched taxonomies

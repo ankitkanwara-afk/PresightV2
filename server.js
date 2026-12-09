@@ -12,7 +12,18 @@ const DATABASE_URL = process.env.DATABASE_URL || "";
 const INGEST_API_TOKEN = process.env.INGEST_API_TOKEN || "";
 const bcrypt = require("bcryptjs");
 
-const DEFAULT_PASS = "REDACTED";
+// Secrets and bootstrap credentials come from the environment only.
+// SESSION_SECRET signs login tokens; if unset, a random one is generated per boot
+// (sessions then end on restart). ADMIN_EMAIL / ADMIN_PASSWORD create the first
+// admin account once, only when no users exist yet.
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
+const SESSION_TTL_MS = Number(process.env.SESSION_TTL_HOURS || 12) * 60 * 60 * 1000;
+const ADMIN_EMAIL = String(process.env.ADMIN_EMAIL || "").trim().toLowerCase();
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "";
+const ADMIN_NAME = process.env.ADMIN_NAME || "Administrator";
+const DEFAULT_REGION = process.env.DEFAULT_REGION || "region_default";
+const TAXONOMY_FILE = path.join(__dirname, "config", "taxonomies.json");
+const ROLES = ["admin", "presales", "sales"];
 
 const ENUMS = {
   category: ["external", "internal"],
@@ -59,63 +70,39 @@ const TAXONOMIES = {
     { id: "ind_other", label: "Other", is_active: true, sort_order: 99 }
   ],
   useCases: [
-    { id: "uc_support_automation", label: "Support Automation", is_active: true, sort_order: 1 },
-    { id: "uc_sales_assist", label: "Sales Assist", is_active: true, sort_order: 2 },
-    { id: "uc_marketing_engagement", label: "Marketing Engagement", is_active: true, sort_order: 3 },
-    { id: "uc_commerce_conversational", label: "Conversational Commerce", is_active: true, sort_order: 4 },
-    { id: "uc_customer_service", label: "Customer Service", is_active: true, sort_order: 5 },
+    { id: "uc_customer_support", label: "Customer Support", is_active: true, sort_order: 1 },
+    { id: "uc_sales_enablement", label: "Sales Enablement", is_active: true, sort_order: 2 },
+    { id: "uc_marketing", label: "Marketing & Engagement", is_active: true, sort_order: 3 },
+    { id: "uc_digital_commerce", label: "Digital Commerce", is_active: true, sort_order: 4 },
+    { id: "uc_operations", label: "Operations & Workflow", is_active: true, sort_order: 5 },
     { id: "uc_internal_enablement", label: "Internal Enablement", is_active: true, sort_order: 6 },
     { id: "uc_other", label: "Other", is_active: true, sort_order: 99 }
   ],
   channels: [
-    { id: "ch_whatsapp", label: "WhatsApp", is_active: true, sort_order: 1 },
-    { id: "ch_voice", label: "Voice", is_active: true, sort_order: 2 },
-    { id: "ch_web_chat", label: "Web Chat", is_active: true, sort_order: 3 },
-    { id: "ch_email", label: "Email", is_active: true, sort_order: 4 },
+    { id: "ch_email", label: "Email", is_active: true, sort_order: 1 },
+    { id: "ch_voice", label: "Phone / Voice", is_active: true, sort_order: 2 },
+    { id: "ch_messaging", label: "Messaging", is_active: true, sort_order: 3 },
+    { id: "ch_web", label: "Web / In-app", is_active: true, sort_order: 4 },
     { id: "ch_other", label: "Other", is_active: true, sort_order: 99 }
   ],
   products: [
-    { id: "prd_ai_agents", label: "AI Agents", is_active: true, sort_order: 1 },
-    { id: "prd_agent_assist", label: "Agent Assist", is_active: true, sort_order: 2 },
-    { id: "prd_campaign_manager", label: "Campaign Manager", is_active: true, sort_order: 3 },
-    { id: "prd_journey_builder", label: "Journey Builder", is_active: true, sort_order: 4 },
-    { id: "prd_voice_ai", label: "Voice AI", is_active: true, sort_order: 5 },
+    { id: "prd_core_platform", label: "Core Platform", is_active: true, sort_order: 1 },
+    { id: "prd_analytics", label: "Analytics Module", is_active: true, sort_order: 2 },
+    { id: "prd_automation", label: "Automation Module", is_active: true, sort_order: 3 },
+    { id: "prd_integrations", label: "Integrations", is_active: true, sort_order: 4 },
+    { id: "prd_professional_services", label: "Professional Services", is_active: true, sort_order: 5 },
     { id: "prd_other", label: "Other", is_active: true, sort_order: 99 }
   ]
 };
 
-const DEFAULT_USERS = [
-  {
-    userId: "u-ankit-kanwara",
-    displayName: "Ankit K",
-    email: "presales.lead@example.com",
-    active: true,
-    presalesRegionId: "region_in",
-    homeRegionId: "region_in",
-    passwordHash: DEFAULT_PASS, // Will be hashed on first use or init
-    needsPasswordReset: true
-  },
-  {
-    userId: "u-ankit-gmail",
-    displayName: "Ankit K (Gmail)",
-    email: "admin.user@example.com",
-    active: true,
-    presalesRegionId: "region_in",
-    homeRegionId: "region_in",
-    passwordHash: DEFAULT_PASS,
-    needsPasswordReset: true
-  },
-  {
-    userId: "admin",
-    displayName: "Administrator",
-    email: "admin",
-    active: true,
-    presalesRegionId: "region_global",
-    homeRegionId: "region_global",
-    passwordHash: "admin",
-    needsPasswordReset: true
+// Teams can swap in their own product / industry lists without touching code.
+if (fs.existsSync(TAXONOMY_FILE)) {
+  try {
+    Object.assign(TAXONOMIES, JSON.parse(fs.readFileSync(TAXONOMY_FILE, "utf8")));
+  } catch (e) {
+    console.error("Ignoring invalid config/taxonomies.json:", e.message);
   }
-];
+}
 
 app.use(express.json({ limit: "2mb" }));
 app.use(express.static(path.join(__dirname, "public")));
@@ -218,40 +205,184 @@ function makeUserIdFromEmail(email) {
   return `u-${local || "user"}`;
 }
 
+function safeEqual(a, b) {
+  const ab = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
+  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
+}
+
+// Machine-to-machine auth for the ingest agent. Fails closed: with no token
+// configured, ingest is disabled rather than open.
 function requireIngestAuth(req, res, next) {
-  if (!INGEST_API_TOKEN) return next();
+  if (!INGEST_API_TOKEN) return res.status(503).json({ error: "Ingest is disabled: set INGEST_API_TOKEN" });
   const authHeader = String(req.headers.authorization || "");
-  if (authHeader !== `Bearer ${INGEST_API_TOKEN}`) {
+  if (!safeEqual(authHeader, `Bearer ${INGEST_API_TOKEN}`)) {
     return res.status(401).json({ error: "Unauthorized" });
   }
   return next();
+}
+
+// ---------- Session tokens (stateless, HMAC-signed) ----------
+
+function signSession(user) {
+  const payload = Buffer.from(
+    JSON.stringify({ uid: user.userId, exp: Date.now() + SESSION_TTL_MS })
+  ).toString("base64url");
+  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function verifySession(token) {
+  const [payload, sig] = String(token || "").split(".");
+  if (!payload || !sig) return null;
+  const expected = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+  if (!safeEqual(sig, expected)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (!data.exp || data.exp < Date.now()) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+async function requireAuth(req, res, next) {
+  const header = String(req.headers.authorization || "");
+  const session = verifySession(header.startsWith("Bearer ") ? header.slice(7) : "");
+  if (!session) return res.status(401).json({ error: "Login required" });
+  const user = await findUser({ userId: session.uid });
+  if (!user || !user.active) return res.status(401).json({ error: "Login required" });
+  req.user = user;
+  return next();
+}
+
+function requireAdmin(req, res, next) {
+  if (req.user?.role !== "admin") return res.status(403).json({ error: "Admin only" });
+  return next();
+}
+
+// Users may only touch their own records; admins can see the whole team.
+function scopeOwner(req, requested) {
+  if (req.user.role === "admin") return requested || "";
+  return req.user.userId;
+}
+
+function canEdit(req, activity) {
+  return req.user.role === "admin" || activity.ownerUserId === req.user.userId;
+}
+
+function temporaryPassword() {
+  return crypto.randomBytes(9).toString("base64url");
+}
+
+// ---------- Storage ----------
+
+function readFileStore() {
+  try {
+    const data = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
+    return {
+      activities: Array.isArray(data.activities) ? data.activities : [],
+      users: Array.isArray(data.users) ? data.users : []
+    };
+  } catch {
+    return { activities: [], users: [] };
+  }
+}
+
+function writeFileStore(store) {
+  fs.writeFileSync(DATA_FILE, JSON.stringify(store, null, 2), "utf8");
+}
+
+function fromFileUser(u) {
+  return {
+    userId: u.userId,
+    displayName: u.displayName,
+    email: u.email,
+    role: ROLES.includes(u.role) ? u.role : "presales",
+    active: u.active !== false,
+    presalesRegionId: u.presalesRegionId || "",
+    homeRegionId: u.homeRegionId || "",
+    passwordHash: u.password_hash || "",
+    needsPasswordReset: Boolean(u.force_password_change)
+  };
+}
+
+function fromRow(r) {
+  return {
+    userId: r.user_id,
+    displayName: r.display_name,
+    email: r.email,
+    role: ROLES.includes(r.role) ? r.role : "presales",
+    active: r.active,
+    presalesRegionId: r.presales_region_id || "",
+    homeRegionId: r.home_region_id || "",
+    passwordHash: r.password_hash || "",
+    needsPasswordReset: Boolean(r.force_password_change)
+  };
+}
+
+// Never send password hashes to the browser.
+function publicUser(u) {
+  const { passwordHash, ...rest } = u;
+  return rest;
+}
+
+async function findUser({ userId, email }) {
+  if (storageMode === "file") {
+    const u = readFileStore().users.find((x) =>
+      userId ? x.userId === userId : String(x.email || "").toLowerCase() === String(email || "").toLowerCase()
+    );
+    return u ? fromFileUser(u) : null;
+  }
+  const result = userId
+    ? await pool.query("SELECT * FROM users WHERE user_id = $1 LIMIT 1", [userId])
+    : await pool.query("SELECT * FROM users WHERE lower(email) = lower($1) LIMIT 1", [email]);
+  return result.rowCount ? fromRow(result.rows[0]) : null;
+}
+
+async function setPassword(userId, plain, forceChange) {
+  const hashed = await bcrypt.hash(plain, 10);
+  if (storageMode === "file") {
+    const store = readFileStore();
+    const u = store.users.find((x) => x.userId === userId);
+    if (!u) return false;
+    u.password_hash = hashed;
+    u.force_password_change = forceChange;
+    writeFileStore(store);
+    return true;
+  }
+  const result = await pool.query(
+    "UPDATE users SET password_hash = $1, force_password_change = $2, updated_at = NOW() WHERE user_id = $3",
+    [hashed, forceChange, userId]
+  );
+  return result.rowCount > 0;
+}
+
+async function countUsers() {
+  if (storageMode === "file") return readFileStore().users.length;
+  const result = await pool.query("SELECT COUNT(*)::int AS n FROM users");
+  return result.rows[0].n;
+}
+
+// Creates the first admin from env vars, once. Existing users and passwords are
+// never touched on restart.
+async function bootstrapAdmin() {
+  if ((await countUsers()) > 0) return;
+  if (!ADMIN_EMAIL || !ADMIN_PASSWORD) {
+    console.warn("No users yet. Set ADMIN_EMAIL and ADMIN_PASSWORD to create the first admin account.");
+    return;
+  }
+  const created = await createUser({ displayName: ADMIN_NAME, email: ADMIN_EMAIL, role: "admin" }, ADMIN_PASSWORD);
+  if (created.error) throw new Error(`Admin bootstrap failed: ${created.error}`);
+  console.log("Created first admin account from ADMIN_EMAIL.");
 }
 
 async function initStorage() {
   if (!DATABASE_URL) {
     storageMode = "file";
     if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-    if (!fs.existsSync(DATA_FILE)) {
-      fs.writeFileSync(DATA_FILE, JSON.stringify({ activities: [], users: DEFAULT_USERS }, null, 2), "utf8");
-    } else {
-      try {
-        const store = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
-        // Force update default users in file mode
-        for (const defU of DEFAULT_USERS) {
-          const uIdx = store.users.findIndex(u => u.email === defU.email);
-          const hashed = await bcrypt.hash(defU.passwordHash, 10);
-          if (uIdx === -1) {
-            store.users.push({ ...defU, password_hash: hashed, force_password_change: true });
-          } else {
-            store.users[uIdx].password_hash = hashed;
-            store.users[uIdx].force_password_change = true;
-          }
-        }
-        fs.writeFileSync(DATA_FILE, JSON.stringify(store, null, 2), "utf8");
-      } catch (e) {
-        console.error("File init update failed:", e.message);
-      }
-    }
+    if (!fs.existsSync(DATA_FILE)) writeFileStore({ activities: [], users: [] });
+    await bootstrapAdmin();
     return;
   }
 
@@ -274,6 +405,7 @@ async function initStorage() {
       user_id TEXT PRIMARY KEY,
       display_name TEXT NOT NULL,
       email TEXT UNIQUE NOT NULL,
+      role TEXT NOT NULL DEFAULT 'presales',
       active BOOLEAN NOT NULL DEFAULT TRUE,
       presales_region_id TEXT,
       home_region_id TEXT,
@@ -284,33 +416,11 @@ async function initStorage() {
       updated_at TIMESTAMPTZ DEFAULT NOW()
     )
   `);
-  
-  // Migrations for existing tables
-  try {
-    await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS data JSONB DEFAULT '{}'::jsonb");
-    await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT");
-    await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS force_password_change BOOLEAN DEFAULT TRUE");
-  } catch (e) {
-    console.log("Migration: Columns might already exist.");
-  }
-
-  for (const user of DEFAULT_USERS) {
-    const hashed = await bcrypt.hash(user.passwordHash, 10);
-    console.log(`Initializing default user: ${user.email} (pass: ${user.passwordHash})`);
-    try {
-      await pool.query(
-        `INSERT INTO users (user_id, display_name, email, active, presales_region_id, home_region_id, password_hash, force_password_change)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-         ON CONFLICT (email) DO UPDATE SET 
-           display_name = EXCLUDED.display_name,
-           password_hash = EXCLUDED.password_hash,
-           force_password_change = EXCLUDED.force_password_change`,
-        [user.userId, user.displayName, user.email, user.active, user.presalesRegionId || null, user.homeRegionId || null, hashed, true]
-      );
-    } catch (e) {
-      console.error(`Failed to init user ${user.email}:`, e.message);
-    }
-  }
+  // Forward-compatible migrations for databases created by earlier versions.
+  await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'presales'");
+  await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT");
+  await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS force_password_change BOOLEAN DEFAULT TRUE");
+  await bootstrapAdmin();
 }
 
 async function readStore() {
@@ -327,102 +437,65 @@ async function readStore() {
 }
 
 async function readUsers() {
-  if (storageMode === "file") {
-    try {
-      const data = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
-      return Array.isArray(data.users) && data.users.length ? data.users : DEFAULT_USERS;
-    } catch {
-      return DEFAULT_USERS;
-    }
-  }
-  const result = await pool.query(
-    `SELECT user_id, display_name, email, active, presales_region_id, home_region_id
-     FROM users
-     ORDER BY display_name ASC`
-  );
-  return result.rows.map((r) => ({
-    userId: r.user_id,
-    displayName: r.display_name,
-    email: r.email,
-    active: r.active,
-    presalesRegionId: r.presales_region_id,
-    homeRegionId: r.home_region_id,
-    needsPasswordReset: r.force_password_change || false
-  }));
+  if (storageMode === "file") return readFileStore().users.map(fromFileUser).map(publicUser);
+  const result = await pool.query("SELECT * FROM users ORDER BY display_name ASC");
+  return result.rows.map(fromRow).map(publicUser);
 }
 
-async function createUser({ displayName, email }) {
+async function createUser({ displayName, email, role }, password) {
   const cleanName = String(displayName || "").trim();
   const cleanEmail = String(email || "").trim().toLowerCase();
+  const cleanRole = ROLES.includes(role) ? role : "presales";
   if (!cleanName || !cleanEmail) return { error: "displayName and email are required" };
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) return { error: "Invalid email format" };
+  if (await findUser({ email: cleanEmail })) return { error: "User with this email already exists" };
+
+  const base = makeUserIdFromEmail(cleanEmail);
+  let userId = base;
+  let suffix = 2;
+  while (await findUser({ userId })) userId = `${base}-${suffix++}`;
+
+  // A user created with a generated password must change it at first login.
+  const forceChange = !password;
+  const plain = password || temporaryPassword();
+  const passwordHash = await bcrypt.hash(plain, 10);
 
   if (storageMode === "file") {
-    const store = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
-    const users = Array.isArray(store.users) ? store.users : [];
-    if (users.some((u) => String(u.email || "").toLowerCase() === cleanEmail)) {
-      return { error: "User with this email already exists" };
-    }
-    let userId = makeUserIdFromEmail(cleanEmail);
-    let suffix = 2;
-    while (users.some((u) => u.userId === userId)) {
-      userId = `${makeUserIdFromEmail(cleanEmail)}-${suffix++}`;
-    }
-    const user = {
+    const store = readFileStore();
+    store.users.push({
       userId,
       displayName: cleanName,
       email: cleanEmail,
+      role: cleanRole,
       active: true,
-      presalesRegionId: "region_in",
-      homeRegionId: "region_in",
-      password_hash: await bcrypt.hash(DEFAULT_PASS, 10),
-      force_password_change: true
-    };
-    users.push(user);
-    store.users = users;
-    fs.writeFileSync(DATA_FILE, JSON.stringify(store, null, 2), "utf8");
-    return { user };
+      presalesRegionId: DEFAULT_REGION,
+      homeRegionId: DEFAULT_REGION,
+      password_hash: passwordHash,
+      force_password_change: forceChange
+    });
+    writeFileStore(store);
+  } else {
+    await pool.query(
+      `INSERT INTO users (user_id, display_name, email, role, active, presales_region_id, home_region_id, password_hash, force_password_change)
+       VALUES ($1, $2, $3, $4, TRUE, $5, $5, $6, $7)`,
+      [userId, cleanName, cleanEmail, cleanRole, DEFAULT_REGION, passwordHash, forceChange]
+    );
   }
-
-  const existing = await pool.query("SELECT user_id FROM users WHERE lower(email) = lower($1) LIMIT 1", [cleanEmail]);
-  if (existing.rowCount) return { error: "User with this email already exists" };
-
-  let userId = makeUserIdFromEmail(cleanEmail);
-  let suffix = 2;
-  while ((await pool.query("SELECT user_id FROM users WHERE user_id = $1 LIMIT 1", [userId])).rowCount) {
-    userId = `${makeUserIdFromEmail(cleanEmail)}-${suffix++}`;
-  }
-  const result = await pool.query(
-    `INSERT INTO users (user_id, display_name, email, active, presales_region_id, home_region_id)
-     VALUES ($1, $2, $3, $4, $5, $6)
-     RETURNING user_id, display_name, email, active, presales_region_id, home_region_id`,
-    [userId, cleanName, cleanEmail, true, "region_in", "region_in"]
-  );
-  const row = result.rows[0];
-  return {
-    user: {
-      userId: row.user_id,
-      displayName: row.display_name,
-      email: row.email,
-      active: row.active,
-      presalesRegionId: row.presales_region_id,
-      homeRegionId: row.home_region_id
-    }
-  };
+  const user = publicUser(await findUser({ userId }));
+  return forceChange ? { user, temporaryPassword: plain } : { user };
 }
 
-async function deleteUser(userId) {
+async function deleteUser(userId, actorId) {
   const id = String(userId || "").trim();
   if (!id) return { error: "userId is required" };
-  if (id === "u-ankit-kanwara") return { error: "Primary test user cannot be deleted" };
+  if (id === actorId) return { error: "You cannot delete your own account" };
 
   if (storageMode === "file") {
-    const store = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
-    const users = Array.isArray(store.users) ? store.users : [];
-    const before = users.length;
-    store.users = users.filter((u) => u.userId !== id);
+    const store = readFileStore();
+    const before = store.users.length;
+    store.users = store.users.filter((u) => u.userId !== id);
     if (store.users.length === before) return { error: "User not found" };
-    fs.writeFileSync(DATA_FILE, JSON.stringify(store, null, 2), "utf8");
+    writeFileStore(store);
     return { deleted: true };
   }
 
@@ -433,14 +506,9 @@ async function deleteUser(userId) {
 
 async function writeStore(activities) {
   if (storageMode === "file") {
-    let users = DEFAULT_USERS;
-    try {
-      const current = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
-      if (Array.isArray(current.users) && current.users.length) users = current.users;
-    } catch {
-      users = DEFAULT_USERS;
-    }
-    fs.writeFileSync(DATA_FILE, JSON.stringify({ activities, users }, null, 2), "utf8");
+    const store = readFileStore();
+    store.activities = activities;
+    writeFileStore(store);
     return;
   }
 
@@ -464,9 +532,46 @@ async function writeStore(activities) {
   }
 }
 
+// ---------- Routes ----------
+
 app.get("/api/health", async (req, res) => {
-  const activities = await readStore();
-  res.json({ status: "ok", app: "presales-impact-phase1", storageMode, activityCount: activities.length });
+  res.json({ status: "ok", app: "presight", storageMode });
+});
+
+app.post("/api/auth/login", async (req, res) => {
+  const { email, password } = req.body || {};
+  if (!email || !password) return res.status(400).json({ error: "Email and password required" });
+
+  const user = await findUser({ email: String(email).trim() });
+  const ok = user && user.active && (await bcrypt.compare(String(password), user.passwordHash || ""));
+  if (!ok) return res.status(401).json({ error: "Invalid credentials" });
+
+  res.json({ token: signSession(user), user: publicUser(user) });
+});
+
+// Everything below needs a valid session, except the ingest endpoint, which
+// has its own machine token.
+app.use("/api", (req, res, next) => {
+  if (req.path.startsWith("/superagent/")) return next();
+  return requireAuth(req, res, next);
+});
+
+app.get("/api/auth/me", (req, res) => {
+  res.json({ user: publicUser(req.user) });
+});
+
+app.post("/api/auth/change-password", async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (!newPassword || String(newPassword).length < 8) {
+    return res.status(400).json({ error: "Password must be at least 8 characters" });
+  }
+  // A forced reset (first login) skips the current-password check; a voluntary change does not.
+  if (!req.user.needsPasswordReset) {
+    const match = await bcrypt.compare(String(currentPassword || ""), req.user.passwordHash || "");
+    if (!match) return res.status(401).json({ error: "Current password is incorrect" });
+  }
+  await setPassword(req.user.userId, String(newPassword), false);
+  res.json({ success: true });
 });
 
 app.get("/api/config/taxonomies", async (req, res) => {
@@ -474,9 +579,10 @@ app.get("/api/config/taxonomies", async (req, res) => {
   res.json({ enums: ENUMS, taxonomies: TAXONOMIES, users });
 });
 
+app.use("/api/admin", requireAdmin);
+
 app.get("/api/admin/users", async (req, res) => {
-  const users = await readUsers();
-  res.json({ items: users });
+  res.json({ items: await readUsers() });
 });
 
 app.post("/api/admin/users", async (req, res) => {
@@ -486,126 +592,27 @@ app.post("/api/admin/users", async (req, res) => {
 });
 
 app.delete("/api/admin/users/:userId", async (req, res) => {
-  const result = await deleteUser(req.params.userId);
+  const result = await deleteUser(req.params.userId, req.user.userId);
   if (result.error) return res.status(400).json({ error: result.error });
   return res.json(result);
 });
 
+// Issues a one-time temporary password, shown once to the admin and never logged.
 app.post("/api/admin/users/:userId/reset-password", async (req, res) => {
-  const userId = req.params.userId;
-  const hashed = await bcrypt.hash(DEFAULT_PASS, 10);
-  
-  if (storageMode === "file") {
-    const store = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
-    const uIdx = store.users.findIndex(u => u.userId === userId);
-    if (uIdx === -1) return res.status(404).json({ error: "User not found" });
-    store.users[uIdx].password_hash = hashed;
-    store.users[uIdx].force_password_change = true;
-    fs.writeFileSync(DATA_FILE, JSON.stringify(store, null, 2), "utf8");
-  } else {
-    await pool.query("UPDATE users SET password_hash = $1, force_password_change = true WHERE user_id = $2", [hashed, userId]);
-  }
-  res.json({ success: true, message: "Password reset to default. User must change it on next login." });
-});
-
-app.post("/api/auth/login", async (req, res) => {
-  const { email, password } = req.body || {};
-  if (!email || !password) return res.status(400).json({ error: "Email and password required" });
-
-  let user = null;
-  if (storageMode === "file") {
-    const store = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
-    user = store.users.find(u => 
-      (u.email && String(u.email).toLowerCase() === String(email).toLowerCase()) ||
-      (u.userId && String(u.userId).toLowerCase() === String(email).toLowerCase())
-    );
-    if (user) {
-      user.passwordHash = user.password_hash;
-      user.needsPasswordReset = user.force_password_change;
-    }
-  } else {
-    const result = await pool.query(
-      "SELECT * FROM users WHERE lower(email) = lower($1) OR (LOWER(id) = lower($1)) LIMIT 1", 
-      [email]
-    );
-    if (result.rowCount) {
-      const r = result.rows[0];
-      user = { 
-        userId: r.user_id || r.id, 
-        displayName: r.display_name || r.username, 
-        email: r.email, 
-        active: r.active || r.is_active, 
-        passwordHash: r.password_hash, 
-        needsPasswordReset: r.force_password_change 
-      };
-    }
-  }
-
-  if (!user || !user.active) {
-    console.log(`Login Failed: User not found or inactive (${email})`);
-    return res.status(401).json({ error: "Invalid credentials" });
-  }
-
-  const match = await bcrypt.compare(password.trim(), user.passwordHash || "");
-  if (!match) {
-    // Fallback for legacy SHA256 if migration is still pending or if it was set recently
-    const legacyHash = crypto.createHash("sha256").update(password.trim()).digest("hex");
-    if (user.passwordHash === legacyHash) {
-      console.log(`Login Success (Legacy SHA256): ${email}`);
-      // Auto-migrate to bcrypt
-      const newHash = await bcrypt.hash(password.trim(), 10);
-      if (storageMode === "file") {
-        const store = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
-        const uIdx = store.users.findIndex(u => u.userId === user.userId);
-        if (uIdx !== -1) {
-          store.users[uIdx].password_hash = newHash;
-          fs.writeFileSync(DATA_FILE, JSON.stringify(store, null, 2), "utf8");
-        }
-      } else {
-        await pool.query("UPDATE users SET password_hash = $1 WHERE user_id = $2", [newHash, user.userId]);
-      }
-    } else {
-      console.log(`Login Failed: Password mismatch for ${email}`);
-      return res.status(401).json({ error: "Invalid credentials" });
-    }
-  }
-
-  console.log(`Login Success: ${email}`);
-  const sessionToken = crypto.randomUUID();
+  const plain = temporaryPassword();
+  const ok = await setPassword(req.params.userId, plain, true);
+  if (!ok) return res.status(404).json({ error: "User not found" });
   res.json({
-    token: sessionToken,
-    user: {
-      userId: user.userId,
-      displayName: user.displayName,
-      email: user.email,
-      needsPasswordReset: user.needsPasswordReset || false
-    }
+    success: true,
+    temporaryPassword: plain,
+    message: "Share this temporary password securely. The user must change it at next login."
   });
-});
-
-app.post("/api/auth/change-password", async (req, res) => {
-  const { userId, newPassword } = req.body || {};
-  if (!userId || !newPassword) return res.status(400).json({ error: "userId and newPassword required" });
-  if (newPassword.length < 6) return res.status(400).json({ error: "Password must be at least 6 characters" });
-
-  const hashed = await bcrypt.hash(newPassword.trim(), 10);
-
-  if (storageMode === "file") {
-    const store = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
-    const uIdx = store.users.findIndex(u => u.userId === userId);
-    if (uIdx === -1) return res.status(404).json({ error: "User not found" });
-    store.users[uIdx].password_hash = hashed;
-    store.users[uIdx].force_password_change = false;
-    fs.writeFileSync(DATA_FILE, JSON.stringify(store, null, 2), "utf8");
-  } else {
-    await pool.query("UPDATE users SET password_hash = $1, force_password_change = false WHERE user_id = $2", [hashed, userId]);
-  }
-  res.json({ success: true });
 });
 
 app.get("/api/activities", async (req, res) => {
   const activities = await readStore();
-  const { month, ownerUserId, commitStatus, sourceType } = req.query;
+  const { month, commitStatus, sourceType } = req.query;
+  const ownerUserId = scopeOwner(req, req.query.ownerUserId);
   let list = activities;
   if (month) list = list.filter((a) => String(a.date || "").startsWith(`${month}`));
   if (ownerUserId) list = list.filter((a) => a.ownerUserId === ownerUserId);
@@ -615,7 +622,8 @@ app.get("/api/activities", async (req, res) => {
 });
 
 app.get("/api/reports/wins-losses", async (req, res) => {
-  const { month, ownerUserId } = req.query;
+  const { month } = req.query;
+  const ownerUserId = scopeOwner(req, req.query.ownerUserId);
   let list = (await readStore()).filter((a) => a.recordStatus !== "archived");
   if (month) list = list.filter((a) => String(a.date || "").startsWith(`${month}`));
   if (ownerUserId) list = list.filter((a) => a.ownerUserId === ownerUserId);
@@ -633,6 +641,7 @@ app.post("/api/activities", async (req, res) => {
   const activities = await readStore();
   const users = await readUsers();
   const record = normalizeRecord(req.body || {}, nowIso);
+  if (req.user.role !== "admin") record.ownerUserId = req.user.userId;
   const missing = validateRequired(record);
   if (missing.length) return res.status(400).json({ error: "Missing required fields", missing });
   if (!hasOwnerUser(record.ownerUserId, users)) return res.status(400).json({ error: "Invalid ownerUserId" });
@@ -644,27 +653,10 @@ app.post("/api/activities", async (req, res) => {
   return res.status(201).json({ item: record });
 });
 
-app.patch("/api/activities/:id", async (req, res) => {
-  const activities = await readStore();
-  const users = await readUsers();
-  const idx = activities.findIndex((a) => a.id === req.params.id);
-  if (idx === -1) return res.status(404).json({ error: "Activity not found" });
-
-  const nowIso = new Date().toISOString();
-  const merged = normalizeRecord({ ...activities[idx], ...req.body, id: activities[idx].id, createdAt: activities[idx].createdAt }, nowIso);
-  const missing = validateRequired(merged);
-  if (missing.length) return res.status(400).json({ error: "Missing required fields", missing });
-  if (!hasOwnerUser(merged.ownerUserId, users)) return res.status(400).json({ error: "Invalid ownerUserId" });
-
-  enforceLeadConstraint(merged, activities);
-  applySfdcConflict(merged, users);
-  activities[idx] = merged;
-  await writeStore(activities);
-  return res.json({ item: merged });
-});
-
+// Declared before "/:id" routes so Express does not treat "bulk-commit" as an id.
 app.patch("/api/activities/bulk-commit", async (req, res) => {
-  const { month, ownerUserId } = req.body || {};
+  const { month } = req.body || {};
+  const ownerUserId = scopeOwner(req, req.body?.ownerUserId);
   if (!month || !ownerUserId) return res.status(400).json({ error: "month and ownerUserId are required" });
 
   const activities = await readStore();
@@ -688,10 +680,30 @@ app.patch("/api/activities/bulk-commit", async (req, res) => {
   res.json({ success: true, count });
 });
 
+app.patch("/api/activities/:id", async (req, res) => {
+  const activities = await readStore();
+  const users = await readUsers();
+  const idx = activities.findIndex((a) => a.id === req.params.id);
+  if (idx === -1 || !canEdit(req, activities[idx])) return res.status(404).json({ error: "Activity not found" });
+
+  const nowIso = new Date().toISOString();
+  const merged = normalizeRecord({ ...activities[idx], ...req.body, id: activities[idx].id, createdAt: activities[idx].createdAt }, nowIso);
+  if (req.user.role !== "admin") merged.ownerUserId = req.user.userId;
+  const missing = validateRequired(merged);
+  if (missing.length) return res.status(400).json({ error: "Missing required fields", missing });
+  if (!hasOwnerUser(merged.ownerUserId, users)) return res.status(400).json({ error: "Invalid ownerUserId" });
+
+  enforceLeadConstraint(merged, activities);
+  applySfdcConflict(merged, users);
+  activities[idx] = merged;
+  await writeStore(activities);
+  return res.json({ item: merged });
+});
+
 app.patch("/api/activities/:id/commit", async (req, res) => {
   const activities = await readStore();
   const idx = activities.findIndex((a) => a.id === req.params.id);
-  if (idx === -1) return res.status(404).json({ error: "Activity not found" });
+  if (idx === -1 || !canEdit(req, activities[idx])) return res.status(404).json({ error: "Activity not found" });
 
   const status = req.body?.commitStatus || (activities[idx].commitStatus === "committed" ? "not_committed" : "committed");
   if (!ENUMS.commitStatus.includes(status)) return res.status(400).json({ error: "Invalid commitStatus" });
@@ -705,7 +717,7 @@ app.patch("/api/activities/:id/commit", async (req, res) => {
 app.post("/api/activities/:id/reject", async (req, res) => {
   const activities = await readStore();
   const idx = activities.findIndex((a) => a.id === req.params.id);
-  if (idx === -1) return res.status(404).json({ error: "Activity not found" });
+  if (idx === -1 || !canEdit(req, activities[idx])) return res.status(404).json({ error: "Activity not found" });
 
   activities[idx].recordStatus = "archived";
   activities[idx].rejectedAt = new Date().toISOString();
@@ -717,7 +729,7 @@ app.post("/api/activities/:id/reject", async (req, res) => {
 app.delete("/api/activities/:id", async (req, res) => {
   const activities = await readStore();
   const idx = activities.findIndex((a) => a.id === req.params.id);
-  if (idx === -1) return res.status(404).json({ error: "Activity not found" });
+  if (idx === -1 || !canEdit(req, activities[idx])) return res.status(404).json({ error: "Activity not found" });
 
   const removed = activities.splice(idx, 1)[0];
   await writeStore(activities);
